@@ -478,7 +478,7 @@ export class ProgressReporter {
   /**
    * Final-line render: re-uses renderActivityBlock to keep visual
    * parity with intermediate edits, then appends «done -- Ns» as the
-   * last line inside the <pre> body so a single block paragraph remains.
+   * last line inside the blockquote body so a single block paragraph remains.
    */
   private renderFinal(entry: ChatProgressEntry): string {
     const snapshot = this.buildSnapshot(entry)
@@ -486,8 +486,8 @@ export class ProgressReporter {
     if (!block) return ''
     const elapsedSec = Math.max(0, Math.floor((this.now() - entry.startedAtMs) / 1000))
     const doneLine = `\n\ndone -- ${elapsedSec}s`
-    if (block.endsWith('</pre>')) {
-      return `${block.slice(0, -'</pre>'.length)}${doneLine}</pre>`
+    if (block.endsWith('</blockquote>')) {
+      return `${block.slice(0, -'</blockquote>'.length)}${doneLine}</blockquote>`
     }
     return `${block}${doneLine}`
   }

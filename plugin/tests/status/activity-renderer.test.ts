@@ -201,8 +201,8 @@ describe('renderActivityBlock', () => {
     const out = renderActivityBlock(snap, baseStart)
     expect(out).toContain('working -- 0s')
     expect(out).toContain('reasoning...')
-    expect(out.startsWith('<pre>')).toBe(true)
-    expect(out.endsWith('</pre>')).toBe(true)
+    expect(out.startsWith('<blockquote>')).toBe(true)
+    expect(out.endsWith('</blockquote>')).toBe(true)
   })
 
   test('renders last 5 calls with arrow prefix', () => {
@@ -254,7 +254,7 @@ describe('renderActivityBlock', () => {
     expect(out).not.toContain(tok)
   })
 
-  test('escapes HTML in <pre> body', () => {
+  test('escapes HTML in blockquote body', () => {
     const snap: ActivitySnapshot = {
       startedAtMs: baseStart,
       calls: [{ toolName: 'Bash', detail: 'bash <script>' }],
@@ -299,7 +299,7 @@ describe('humanized lines wired into render (M1)', () => {
   // carry a `humanized` HTML string, and fall back to the plain detail
   // path for tools that don't have a richer label (TodoWrite, unknown).
 
-  test('Bash humanized line emits `running: <code>cmd</code>` inside <pre>', () => {
+  test('Bash humanized line emits `running: <code>cmd</code>` inside blockquote', () => {
     const humanized = buildHumanizedActivityLine('Bash', { command: 'bun test' })
     expect(humanized).toBe('running: <code>bun test</code>')
     const snap: ActivitySnapshot = {

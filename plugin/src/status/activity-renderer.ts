@@ -302,7 +302,10 @@ export function renderActivityBlock(
     const head = lastNl > 0 ? truncated.slice(0, lastNl) : truncated
     body = `${head}\n…+truncated`
   }
-  return `<pre>${body}</pre>`
+  // Blockquote gives the Telegram blue accent-bar "плашка" look (vs the plain
+  // white <pre> box). Inline <code>/<b> tags on humanized lines render fine
+  // inside a blockquote; only <pre>/nested-blockquote are disallowed there.
+  return `<blockquote>${body}</blockquote>`
 }
 
 /**

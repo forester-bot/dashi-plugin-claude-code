@@ -53,9 +53,25 @@ export const AppConfigSchema = z.object({
     // Warchief request 2026-05-27: the bare «Печатает...» bubble is visual
     // noise on top of the TmuxMirror status card. When true, StatusManager
     // skips the initial sendMessage while state is `typing` — the bubble is
-    // created lazily on the first thinking/tool/activity transition. Native
-    // sendChatAction (header animation) is unaffected.
+    // created lazily on the first thinking/tool/activity transition. The
+    // native sendChatAction header pulse («typing…») keeps firing regardless —
+    // in this suppressed-bubble path AND in `indicator: 'reaction'` mode (see
+    // startReactionOnly), so the user always sees work is in flight.
     suppress_typing_bubble: z.boolean().default(true),
+    // Anti-flood (2026-06-06): how the bot signals "received, working" while
+    // Claude composes a reply.
+    //   * 'reaction' (default) — fire ONE setMessageReaction on the user's
+    //     inbound message and nothing else. Zero edit-cycles → no Telegram
+    //     flood-wait. This is the production posture for the magos/primarch
+    //     DM bots (Богдан's request: kill the flickering «Печатает…» plaque).
+    //   * 'bubble' — legacy StatusManager behaviour: a transient message that
+    //     is edited periodically (typing/thinking/tool/activity). Generates a
+    //     stream of editMessageText calls and is the root cause of the
+    //     recurring bot-wide 429s. Kept for opt-in / tests only.
+    indicator: z.enum(['bubble', 'reaction']).default('reaction'),
+    // Reaction emoji used in `indicator: 'reaction'` mode. Must be in
+    // Telegram's fixed reaction whitelist (👨‍💻 is allowed).
+    working_emoji: z.string().default('👨‍💻'),
   }).default({}),
   album: z.object({
     flush_ms: z.number().int().positive().default(2000),

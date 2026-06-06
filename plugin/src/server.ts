@@ -856,12 +856,14 @@ function shutdown(): void {
   shuttingDown = true
   log.info('shutting down')
 
-  // Best-effort: clean up any pulsing status messages so the chat doesn't
-  // show a stale "Печатает..." after the bot dies. Errors are swallowed
-  // inside cancel(); we don't await — the 2s SIGKILL deadline below is the
-  // hard upper bound on shutdown latency.
+  // Best-effort: remove any pulsing status messages so the chat doesn't show
+  // a stale "Печатает..." after the bot dies. dismiss:true deletes the bubble
+  // outright instead of leaving an "Остановлено: shutdown" plaque — a routine
+  // restart should leave no debris. Errors are swallowed inside cancel(); we
+  // don't await — the 2s SIGKILL deadline below is the hard upper bound on
+  // shutdown latency.
   for (const chatId of statusManager.activeChatIds()) {
-    void statusManager.cancel(chatId, 'shutdown')
+    void statusManager.cancel(chatId, 'shutdown', { dismiss: true })
   }
 
   // Multichat: stop the router's outbox loops and pool watchdog. tmux

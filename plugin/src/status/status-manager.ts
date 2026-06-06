@@ -140,6 +140,10 @@ export interface TelegramApiForStatus {
   // tests can stub a minimal surface. Action expires after 5 s on Telegram's
   // side, so the manager re-pulses on a 4 s timer while a status is active.
   sendChatAction?: TelegramApi['sendChatAction']
+  // Used by `indicator: 'reaction'` mode: one reaction on the inbound
+  // message instead of a streaming bubble. Optional so unit tests / legacy
+  // surfaces that never enable reaction mode don't have to stub it.
+  setMessageReaction?: TelegramApi['setMessageReaction']
 }
 
 export interface StatusManagerDeps {
@@ -244,6 +248,12 @@ interface InternalEntry {
   disabled: boolean
   messageGoneRecoveryDone: boolean
   parseDowngraded: boolean
+  // Reaction-mode marker. When true the entry exists ONLY to keep the
+  // native `typing…` header pulse + TTL alive — it must NEVER own a
+  // rolling edit-bubble. ensureBubble() and editSafely() short-circuit on
+  // this flag, so update()/recordActivityByChatId() can fire freely without
+  // ever issuing sendMessage/editMessageText (the bot-wide 429 source).
+  reactionOnly: boolean
   // MED-A #4: 429 backoff. When Telegram's rate-limit wrapper exhausts
   // its retries and surfaces the `flood` classifier kind, we capture
   // `now + retryAfterSec*1000` here. Subsequent timer ticks (interval
@@ -465,6 +475,41 @@ export class StatusManager {
         generation: 0,
       }
     }
+    // Anti-flood reaction mode: NO streaming edit-bubble (that rolling
+    // editMessageText storm was the bot-wide 429 source). Instead we keep
+    // two lightweight signals the warchief asked for (2026-06-06):
+    //   • ONE reaction on the user's inbound message ("received, working"),
+    //   • the native Telegram `typing…` header indicator, pulsed via
+    //     sendChatAction — harmless, never the 429 source, and the only cue
+    //     left that tells him work is in flight.
+    // A reaction-only entry IS created so the pulse + TTL have somewhere to
+    // live and complete()/cancel() tear them down; ensureBubble()/editSafely()
+    // short-circuit on entry.reactionOnly, so not one sendMessage/edit ever
+    // fires. The final answer still ships via the normal reply path. A missing
+    // inbound id just skips the reaction — the typing pulse still runs.
+    if (this.config.status.indicator === 'reaction') {
+      if (replyToMessageId !== undefined && this.telegramApi.setMessageReaction) {
+        try {
+          await this.telegramApi.setMessageReaction(
+            chatId,
+            replyToMessageId,
+            this.config.status.working_emoji,
+          )
+        } catch (err) {
+          // Reaction is best-effort cosmetics; never let it block delivery.
+          this.log.warn('status reaction failed (ignored)', {
+            chat_id: chatId,
+            message_id: replyToMessageId,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        }
+      }
+      // Serialize against concurrent starts so two inbound messages can't
+      // stack pulses / leak timers on the same chat.
+      return this.runLifecycle(chatId, () =>
+        this.startReactionOnly(chatId, replyToMessageId),
+      )
+    }
     // Serialize per-chat lifecycle ops so two concurrent start() calls
     // can't both pass the `entries.has` check, both fire sendMessage,
     // then race on entries.set — one Telegram message ended up orphaned
@@ -599,6 +644,7 @@ export class StatusManager {
       messageGoneRecoveryDone: false,
       parseDowngraded: false,
       pausedUntil: 0,
+      reactionOnly: false,
     }
     this.entries.set(chatId, entry)
     const generation = entry.generation
@@ -678,6 +724,81 @@ export class StatusManager {
     }
   }
 
+  // Reaction-mode lifecycle body: create a bubble-free entry whose only
+  // Telegram I/O is the native `typing…` header pulse (sendChatAction).
+  // Mirrors startInternal's supersede + timer scaffolding but deliberately
+  // OMITS the bubble interval ticker — editSafely()/ensureBubble() both bail
+  // on entry.reactionOnly, so the rolling plaque (and its 429 edit-storm)
+  // never appears. The reaction itself is set by the caller before we run.
+  private async startReactionOnly(
+    chatId: string,
+    replyToMessageId: number | undefined,
+  ): Promise<StatusHandle> {
+    // Supersede any existing entry (reaction-only or a stale bubble) so we
+    // don't stack pulses / leak timers. No "superseded" edit is emitted —
+    // keeping this path edit-free preserves the anti-flood guarantee.
+    const prev = this.entries.get(chatId)
+    if (prev) {
+      prev.generation += 1
+      prev.handle.generation = prev.generation
+      this.stopTimers(prev)
+      this.entries.delete(chatId)
+    }
+
+    const handle: MutableHandle = {
+      chatId,
+      messageId: 0,
+      startedAt: this.now(),
+      generation: 1,
+    }
+    const entry: InternalEntry = {
+      handle,
+      state: { kind: 'typing' },
+      tick: 0,
+      lastText: '',
+      intervalHandle: null,
+      ttlHandle: null,
+      chatActionHandle: null,
+      replyToMessageId,
+      bubbleSuppressed: true,
+      bubbleCreationPromise: null,
+      generation: 1,
+      activityCalls: [],
+      activityPhase: 'reasoning',
+      activityStartedAt: this.now(),
+      lastToolRenderAt: Number.NEGATIVE_INFINITY,
+      toolUseIndex: new Map(),
+      disabled: false,
+      messageGoneRecoveryDone: false,
+      parseDowngraded: false,
+      pausedUntil: 0,
+      reactionOnly: true,
+    }
+    this.entries.set(chatId, entry)
+    const generation = entry.generation
+
+    // Native top «печатает…» — immediate pulse + 4 s re-pulse. The bubble
+    // interval ticker (the rolling-edit / 429 source) is NOT started.
+    void this.pulseChatAction(entry)
+    entry.chatActionHandle = this.setTimer(
+      () => this.chatActionTick(chatId, generation),
+      CHAT_ACTION_PULSE_MS,
+    )
+    // TTL guard so a crashed session doesn't pulse `typing` forever.
+    entry.ttlHandle = this.setTimer(() => {
+      const live = this.entries.get(chatId)
+      if (!live || live.generation !== generation) return
+      void this.cancel(chatId, 'ttl')
+    }, this.config.status.ttl_ms)
+
+    return {
+      chatId: handle.chatId,
+      messageId: handle.messageId,
+      startedAt: handle.startedAt,
+      generation: entry.generation,
+    }
+  }
+
   // Lazy-create the Telegram message bubble when state advances from typing
   // to anything else (thinking/tool/activity/stopped/error). No-op when the
   // bubble already exists. Used by update() and recordActivityByChatId().
@@ -690,6 +811,9 @@ export class StatusManager {
   // the next event (codex HIGH #4).
   private async ensureBubble(entry: InternalEntry, state: StatusState): Promise<void> {
     if (entry.disabled) return
+    // Reaction-only entries never grow a bubble — the whole point of the
+    // mode is to keep the chat edit-free (anti-429). Bail before any send.
+    if (entry.reactionOnly) return
     if (!entry.bubbleSuppressed) return
     if (state.kind === 'typing') return
     if (entry.bubbleCreationPromise !== null) {
@@ -1063,7 +1187,11 @@ export class StatusManager {
     })
   }
 
-  async cancel(chatId: string, reason: string): Promise<void> {
+  async cancel(
+    chatId: string,
+    reason: string,
+    opts: { dismiss?: boolean } = {},
+  ): Promise<void> {
     // Synchronous bookkeeping FIRST (see complete()). The "Остановлено"
     // edit runs inside the lifecycle lock to serialize against starts.
     const entry = this.entries.get(chatId)
@@ -1091,6 +1219,27 @@ export class StatusManager {
     if (entry.bubbleSuppressed) return
     if (entry.disabled) return
     const messageId = entry.handle.messageId
+
+    // dismiss → remove the transient bubble entirely instead of leaving a
+    // terminal "Остановлено: <reason>" label. Used on graceful shutdown so a
+    // plugin restart leaves no debris in the chat (same end state as a normal
+    // complete()). Falls through to the edit path when the adapter can't
+    // delete, so we never leak a live pulse.
+    if (opts.dismiss && this.telegramApi.deleteMessage) {
+      const deleteMessage = this.telegramApi.deleteMessage
+      return this.runLifecycle(chatId, async () => {
+        try {
+          await deleteMessage(chatId, messageId)
+        } catch (err) {
+          this.log.debug('status dismiss delete failed (ignored)', {
+            chat_id: chatId,
+            message_id: messageId,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        }
+      })
+    }
+
     const text = renderState({ kind: 'stopped', reason }, 0, this.now())
     return this.runLifecycle(chatId, async () => {
       try {
@@ -1130,6 +1279,8 @@ export class StatusManager {
     // go through ensureBubble() instead. Guard defends timer-driven ticks
     // that fire before the first non-typing transition.
     if (entry.disabled) return
+    // Reaction-only entries hold no bubble — never edit (anti-429 guarantee).
+    if (entry.reactionOnly) return
     if (entry.bubbleSuppressed || entry.handle.messageId === 0) return
     if (text === entry.lastText) {
       // Skip the network roundtrip; Telegram would respond with "message is

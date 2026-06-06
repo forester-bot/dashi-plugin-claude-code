@@ -108,9 +108,16 @@ interface Grammy429 {
 // error) can't lock a chat's FIFO queue for minutes on end. The per-chat
 // tail-promise chain blocks all subsequent sends to the same chat until the
 // in-flight op finishes, so worst-case stall = maxRetries × MAX_RETRY_AFTER_S.
-// With defaults (3 × 60s) that's a 3-minute ceiling; if Telegram really
-// needs longer, the bounded retries exhaust and the caller sees the 429.
-const MAX_RETRY_AFTER_S = 60
+//
+// FIX (2026-06-04, primarch): a BOT-WIDE flood-wait (whole token banned for
+// hours) is not a transient per-chat 429 — retrying it just hangs the reply
+// tool. With a multi-chunk reply each part 429s and the per-chat FIFO
+// serializes the waits, so 3×60s × N chunks wedged the agent for 10-15 min
+// ("Symbioting 14m"), which the operator perceived as a stuck bot. Cap the
+// single sleep to 8s so a real flood-wait fails fast (one quick retry, then
+// the caller sees the 429 and the Stop hook counts it as "tried" → no loop).
+// The token buckets above already pace normal bursts so legit 429s are rare.
+const MAX_RETRY_AFTER_S = 8
 
 function parse429(err: unknown): { retryAfter: number } | null {
   if (typeof err !== 'object' || err === null) return null
@@ -135,7 +142,7 @@ export function createRateLimitedTelegramApi(
     perChatBurstCapacity: opts.perChatBurstCapacity ?? 3,
     globalRefillPerSec: opts.globalRefillPerSec ?? 25,
     globalBurstCapacity: opts.globalBurstCapacity ?? 25,
-    maxRetries: opts.maxRetries ?? 3,
+    maxRetries: opts.maxRetries ?? 2,
     jitterMaxMs: opts.jitterMaxMs ?? 150,
   }
   const now = opts.now ?? ((): number => Date.now())

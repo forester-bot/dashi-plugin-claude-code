@@ -79,7 +79,7 @@ function makeConfig(): AppConfig {
       interval_ms: 700,
       ttl_ms: 300_000,
       delete_on_complete: true,
-      suppress_typing_bubble: false,
+      suppress_typing_bubble: false, indicator: 'bubble', working_emoji: '👨‍💻',
     },
     album: { flush_ms: 2000 },
     voice: { provider: 'groq', language: 'ru', model: 'whisper-large-v3-turbo' },

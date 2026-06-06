@@ -28,6 +28,12 @@ function makeConfig(overrides: Partial<AppConfig['status']> = {}): AppConfig {
       // suite covers the non-suppressed path. Dedicated tests below opt in
       // by passing { suppress_typing_bubble: true } via overrides.
       suppress_typing_bubble: false,
+      // Existing suite asserts the streaming-bubble path. The schema default
+      // is `reaction` (no edit-flood) for production; pin tests to `bubble`
+      // so the legacy assertions stay meaningful. Reaction-mode coverage is a
+      // dedicated block below.
+      indicator: 'bubble',
+      working_emoji: '👨‍💻',
       ...overrides,
     },
     album: { flush_ms: 2000 },
@@ -113,12 +119,13 @@ class FakeClock {
 }
 
 interface ApiCall {
-  kind: 'send' | 'edit' | 'delete' | 'chat_action'
+  kind: 'send' | 'edit' | 'delete' | 'chat_action' | 'react'
   chatId: string
   messageId?: number
   text?: string
   opts?: unknown
   action?: string
+  emoji?: string
 }
 
 interface FakeApi {
@@ -152,6 +159,9 @@ function makeFakeApi(): FakeApi {
     sendChatAction: async (chatId: string, action: string) => {
       state.calls.push({ kind: 'chat_action', chatId, action })
     },
+    setMessageReaction: async (chatId: string, messageId: number, emoji: string) => {
+      state.calls.push({ kind: 'react', chatId, messageId, emoji })
+    },
   }
   return state
 }
@@ -170,6 +180,93 @@ function makeManager(opts: { config?: AppConfig; clock?: FakeClock; api?: FakeAp
   })
   return { mgr, clock, api, config }
 }
+
+describe('StatusManager reaction mode (anti-flood)', () => {
+  // Warchief request 2026-06-06: keep the native top «печатает…» header
+  // (sendChatAction — harmless, never the 429 source) AND the one-shot
+  // reaction marker, but NEVER the rolling edit-bubble (that editMessageText
+  // storm was the bot-wide 429 source).
+  test('start() sets ONE reaction + native typing pulse, never a bubble', async () => {
+    const { mgr, api } = makeManager({
+      config: makeConfig({ indicator: 'reaction', working_emoji: '👨‍💻' }),
+    })
+    const handle = await mgr.start('164795011', 555)
+
+    // Exactly one reaction, on the user's inbound message id.
+    const reacts = api.calls.filter((c) => c.kind === 'react')
+    expect(reacts.length).toBe(1)
+    expect(reacts[0]!.chatId).toBe('164795011')
+    expect(reacts[0]!.messageId).toBe(555)
+    expect(reacts[0]!.emoji).toBe('👨‍💻')
+
+    // Native top «печатает…» fires immediately (header animation kept alive).
+    const actions = api.calls.filter((c) => c.kind === 'chat_action')
+    expect(actions.length).toBe(1)
+    expect(actions[0]!.action).toBe('typing')
+
+    // But the rolling bubble surface is gone: no send, no edit ever.
+    expect(api.calls.some((c) => c.kind === 'send')).toBe(false)
+    expect(api.calls.some((c) => c.kind === 'edit')).toBe(false)
+
+    // A live reaction-only entry exists so the pulse + TTL have somewhere to
+    // live and complete()/cancel() can clean them up.
+    expect(handle.generation).toBe(1)
+    expect(mgr.isActive('164795011')).toBe(true)
+  })
+
+  test('reaction mode re-pulses typing on the 4s timer, never edits', async () => {
+    const { mgr, api, clock } = makeManager({
+      config: makeConfig({ indicator: 'reaction', working_emoji: '👨‍💻' }),
+    })
+    await mgr.start('164795011', 555)
+    // Immediate pulse + two more across 9 s (4 s cadence).
+    clock.advance(9000)
+    expect(api.calls.filter((c) => c.kind === 'chat_action').length).toBeGreaterThanOrEqual(3)
+    // Still zero bubble I/O.
+    expect(api.calls.some((c) => c.kind === 'edit' || c.kind === 'send')).toBe(false)
+  })
+
+  test('reaction mode never sends/edits a bubble even after update/complete', async () => {
+    const { mgr, api } = makeManager({
+      config: makeConfig({ indicator: 'reaction', working_emoji: '👨‍💻' }),
+    })
+    const handle = await mgr.start('164795011', 555)
+    await mgr.update(handle, { kind: 'thinking' })
+    await mgr.updateByChatId('164795011', { kind: 'tool', toolName: 'Bash' })
+    await mgr.complete('164795011')
+
+    expect(api.calls.filter((c) => c.kind === 'react').length).toBe(1)
+    expect(api.calls.some((c) => c.kind === 'edit' || c.kind === 'send')).toBe(false)
+    // Entry gone after complete — pulse timer stopped.
+    expect(mgr.isActive('164795011')).toBe(false)
+  })
+
+  test('complete() stops the typing pulse (no further chat_action after)', async () => {
+    const { mgr, api, clock } = makeManager({
+      config: makeConfig({ indicator: 'reaction', working_emoji: '👨‍💻' }),
+    })
+    await mgr.start('164795011', 555)
+    await mgr.complete('164795011')
+    const before = api.calls.filter((c) => c.kind === 'chat_action').length
+    clock.advance(20000)
+    const after = api.calls.filter((c) => c.kind === 'chat_action').length
+    expect(after).toBe(before)
+  })
+
+  test('missing inbound message id → no reaction, typing pulse still fires', async () => {
+    const { mgr, api } = makeManager({
+      config: makeConfig({ indicator: 'reaction' }),
+    })
+    await mgr.start('164795011', undefined)
+    // No message to react to → no reaction.
+    expect(api.calls.some((c) => c.kind === 'react')).toBe(false)
+    // But the native typing header still fires (no message id needed for it).
+    expect(api.calls.filter((c) => c.kind === 'chat_action').length).toBe(1)
+    // And still no bubble.
+    expect(api.calls.some((c) => c.kind === 'send' || c.kind === 'edit')).toBe(false)
+    expect(mgr.isActive('164795011')).toBe(true)
+  })
+})
 
 describe('StatusManager.start', () => {
   test('sends initial typing message via sendMessage', async () => {
@@ -360,6 +457,38 @@ describe('StatusManager.cancel', () => {
     await mgr.cancel('999', 'nope')
     expect(api.calls.length).toBe(0)
   })
+
+  test('cancel with dismiss deletes the bubble instead of editing «Остановлено»', async () => {
+    // Graceful-shutdown path: a restart should leave no "Остановлено: shutdown"
+    // debris in the chat. With { dismiss: true } the transient bubble is
+    // removed entirely, exactly like a normal complete().
+    const { mgr, api } = makeManager()
+    await mgr.start('164795011', undefined)
+    const editsBefore = api.calls.filter((c) => c.kind === 'edit').length
+    await mgr.cancel('164795011', 'shutdown', { dismiss: true })
+    const deletes = api.calls.filter((c) => c.kind === 'delete')
+    expect(deletes.length).toBe(1)
+    // No new "Остановлено" edit was appended.
+    const edits = api.calls.filter((c) => c.kind === 'edit')
+    expect(edits.length).toBe(editsBefore)
+    expect(edits.find((e) => e.text?.includes('Остановлено'))).toBeUndefined()
+    expect(mgr.isActive('164795011')).toBe(false)
+  })
+
+  test('cancel with dismiss falls back to «Остановлено» edit when deleteMessage is unavailable', async () => {
+    // Defensive fallback: if the Telegram adapter has no deleteMessage we must
+    // still terminate the bubble — mark it stopped rather than leak a pulse.
+    const api = makeFakeApi()
+    // Strip deleteMessage to simulate an adapter that can't delete.
+    const { deleteMessage: _omit, ...withoutDelete } = api.api
+    api.api = withoutDelete as TelegramApiForStatus
+    const { mgr } = makeManager({ api })
+    await mgr.start('164795011', undefined)
+    await mgr.cancel('164795011', 'shutdown', { dismiss: true })
+    const edits = api.calls.filter((c) => c.kind === 'edit')
+    expect(edits[edits.length - 1]!.text).toContain('Остановлено')
+    expect(api.calls.filter((c) => c.kind === 'delete').length).toBe(0)
+  })
 })
 
 describe('StatusManager interval ticker', () => {
@@ -476,7 +605,7 @@ describe('StatusManager.recordActivityByChatId', () => {
     })
     const edits = api.calls.filter((c) => c.kind === 'edit')
     const last = edits[edits.length - 1]!
-    expect(last.text).toContain('<pre>')
+    expect(last.text).toContain('<blockquote>')
     expect(last.text).toContain('working --')
     // Humanized line: Bash non-curl/git/read → `running: <code>cmd</code>`
     expect(last.text).toContain('running: <code>bun test</code>')
